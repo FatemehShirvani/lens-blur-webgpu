@@ -1,0 +1,22 @@
+body {
+  background: white;
+  color: black;
+}
+
+canvas {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: black;
+  cursor: grab;
+  touch-action: none;
+  margin-top: 8px;
+}
+
+canvas.dragging {
+  cursor: grabbing;
+}
+
+#status.error {
+  color: red;
+}
