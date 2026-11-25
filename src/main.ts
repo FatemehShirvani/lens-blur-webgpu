@@ -1,19 +1,38 @@
 import { mat4, vec3 } from 'gl-matrix';
 import shaderSource from './scene.wgsl?raw';
 import displaySource from './display.wgsl?raw';
+import coverageSource from './coverage.wgsl?raw';
 import './style.css';
 
-const canvas = document.querySelector<HTMLCanvasElement>('#viewport');
-const status = document.querySelector<HTMLParagraphElement>('#status');
-const viewMode = document.querySelector<HTMLSelectElement>('#view-mode');
-if (!canvas || !status || !viewMode) throw new Error('Viewport elements are missing.');
+function element<T extends HTMLElement>(selector: string): T {
+  const found = document.querySelector<T>(selector);
+  if (!found) throw new Error(`Missing page element ${selector}.`);
+  return found;
+}
+const canvas = element<HTMLCanvasElement>('#viewport');
+const status = element<HTMLParagraphElement>('#status');
+const viewMode = element<HTMLSelectElement>('#view-mode');
+const layerSelect = element<HTMLSelectElement>('#layer');
+const peelMode = element<HTMLSelectElement>('#peel-mode');
+const apertureSlider = element<HTMLInputElement>('#aperture');
+const apertureValue = element<HTMLOutputElement>('#aperture-value');
+const coverageText = element<HTMLParagraphElement>('#coverage');
+
+/** Number of depth-peeled layers; four depths fit in one RGBA texture, as in the paper. */
+const LAYER_COUNT = 4;
+const FIELD_OF_VIEW = Math.PI / 4;
+
+/** Slider 0–100 maps exponentially to a lens diameter E of 0.01–2 scene units. */
+function apertureFromSlider(): number {
+  return 0.01 * Math.pow(200, Number(apertureSlider.value) / 100);
+}
 
 type Mesh = { vertexBuffer: GPUBuffer; indexBuffer: GPUBuffer; indexCount: number };
 type SceneObject = { mesh: Mesh; uniformBuffer: GPUBuffer; bindGroup: GPUBindGroup; model: mat4; color: [number, number, number, number] };
 
 function showStatus(message: string, error = false): void {
-  status!.textContent = message;
-  status!.classList.toggle('error', error);
+  status.textContent = message;
+  status.classList.toggle('error', error);
 }
 
 function createMesh(device: GPUDevice, vertices: Float32Array, indices: Uint32Array): Mesh {
@@ -25,7 +44,7 @@ function createMesh(device: GPUDevice, vertices: Float32Array, indices: Uint32Ar
 }
 
 async function loadBunny(device: GPUDevice): Promise<Mesh> {
-  const response = await fetch('/models/stanford-bunny.obj');
+  const response = await fetch(`${import.meta.env.BASE_URL}models/stanford-bunny.obj`);
   if (!response.ok) throw new Error(`Could not load bunny mesh (${response.status}).`);
   const positions: number[] = [];
   const indices: number[] = [];
@@ -81,32 +100,46 @@ function createFloor(device: GPUDevice): Mesh {
   ]), new Uint32Array([0, 2, 1, 0, 3, 2]));
 }
 
+
 async function start(): Promise<void> {
   if (!navigator.gpu) return showStatus('WebGPU is unavailable. Use a current Chrome or Edge browser.', true);
   const adapter = await navigator.gpu.requestAdapter();
   if (!adapter) return showStatus('No WebGPU adapter was found.', true);
   const device = await adapter.requestDevice();
-  const context = canvas!.getContext('webgpu');
+  const context = canvas.getContext('webgpu');
   if (!context) return showStatus('Could not create the WebGPU canvas context.', true);
   const format = navigator.gpu.getPreferredCanvasFormat();
   context.configure({ device, format, alphaMode: 'opaque' });
 
+  // --- Peeling pipeline: group 0 = per-object uniforms, group 1 = previous layer depth + peel settings.
+  const objectLayout = device.createBindGroupLayout({ entries: [
+    { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+  ] });
+  const peelLayout = device.createBindGroupLayout({ entries: [
+    { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'unfilterable-float' } },
+    { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+  ] });
   const module = device.createShaderModule({ code: shaderSource });
   const pipeline = device.createRenderPipeline({
-    layout: 'auto',
+    layout: device.createPipelineLayout({ bindGroupLayouts: [objectLayout, peelLayout] }),
     vertex: { module, entryPoint: 'vertexMain', buffers: [{ arrayStride: 24, attributes: [
       { shaderLocation: 0, offset: 0, format: 'float32x3' },
       { shaderLocation: 1, offset: 12, format: 'float32x3' },
     ] }] },
     fragment: { module, entryPoint: 'fragmentMain', targets: [{ format: 'rgba8unorm' }, { format: 'r32float' }] },
     primitive: { topology: 'triangle-list', cullMode: 'none' },
-    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+    depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' },
   });
+  const peelUniforms = Array.from({ length: LAYER_COUNT }, () =>
+    device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
+  // Layer 0 never reads a previous layer, but its bind group still needs a texture.
+  const dummyDepth = device.createTexture({ size: [1, 1], format: 'r32float', usage: GPUTextureUsage.TEXTURE_BINDING });
 
+  // --- Display pipeline: shows one layer's color or linear depth.
   const displayModule = device.createShaderModule({ code: displaySource });
   const displayLayout = device.createBindGroupLayout({ entries: [
-    { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-    { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'unfilterable-float' } },
+    { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+    { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'unfilterable-float', viewDimension: '2d-array' } },
     { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
   ] });
   const displayPipeline = device.createRenderPipeline({
@@ -115,7 +148,21 @@ async function start(): Promise<void> {
     fragment: { module: displayModule, entryPoint: 'fragmentMain', targets: [{ format }] },
     primitive: { topology: 'triangle-list' },
   });
-  const displaySettings = device.createBuffer({ size: 8, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const displaySettings = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+
+  // --- Coverage statistics: non-empty pixel count per layer, read back a few times per second.
+  const coverageModule = device.createShaderModule({ code: coverageSource });
+  const coverageLayout = device.createBindGroupLayout({ entries: [
+    { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float', viewDimension: '2d-array' } },
+    { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+  ] });
+  const coveragePipeline = device.createComputePipeline({
+    layout: device.createPipelineLayout({ bindGroupLayouts: [coverageLayout] }),
+    compute: { module: coverageModule, entryPoint: 'main' },
+  });
+  const countBuffer = device.createBuffer({ size: 4 * LAYER_COUNT, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+  const readbackBuffer = device.createBuffer({ size: 4 * LAYER_COUNT, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  let readbackPending = false;
 
   const bunny = await loadBunny(device);
   const floor = createFloor(device);
@@ -126,7 +173,7 @@ async function start(): Promise<void> {
     const size = mesh === bunny ? scale * bunnyScale : scale;
     mat4.scale(model, model, [size, size, size]);
     const uniformBuffer = device.createBuffer({ size: 208, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    const bindGroup = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
+    const bindGroup = device.createBindGroup({ layout: objectLayout, entries: [
       { binding: 0, resource: { buffer: uniformBuffer } },
     ] });
     return { mesh, uniformBuffer, bindGroup, model, color };
@@ -155,15 +202,15 @@ async function start(): Promise<void> {
   let draggingPointer: number | null = null;
   let lastX = 0;
   let lastY = 0;
-  canvas!.addEventListener('pointerdown', (event) => {
+  canvas.addEventListener('pointerdown', (event) => {
     if (event.button !== 0) return;
     draggingPointer = event.pointerId;
     lastX = event.clientX;
     lastY = event.clientY;
-    canvas!.setPointerCapture(event.pointerId);
-    canvas!.classList.add('dragging');
+    canvas.setPointerCapture(event.pointerId);
+    canvas.classList.add('dragging');
   });
-  canvas!.addEventListener('pointermove', (event) => {
+  canvas.addEventListener('pointermove', (event) => {
     if (event.pointerId !== draggingPointer) return;
     yaw -= (event.clientX - lastX) * 0.005;
     pitch = Math.max(-1.4, Math.min(1.4, pitch + (event.clientY - lastY) * 0.005));
@@ -173,46 +220,82 @@ async function start(): Promise<void> {
   function stopDragging(event: PointerEvent): void {
     if (event.pointerId !== draggingPointer) return;
     draggingPointer = null;
-    canvas!.classList.remove('dragging');
+    canvas.classList.remove('dragging');
   }
-  canvas!.addEventListener('pointerup', stopDragging);
-  canvas!.addEventListener('pointercancel', stopDragging);
-  canvas!.addEventListener('wheel', (event) => {
+  canvas.addEventListener('pointerup', stopDragging);
+  canvas.addEventListener('pointercancel', stopDragging);
+  canvas.addEventListener('wheel', (event) => {
     event.preventDefault();
     distance = Math.max(3, Math.min(35, distance * Math.exp(event.deltaY * 0.001)));
   }, { passive: false });
 
-  let depthAttachment: GPUTexture;
-  let colorTexture: GPUTexture;
-  let linearDepthTexture: GPUTexture;
-  let displayBindGroup: GPUBindGroup;
+  function updateApertureLabel(): void {
+    const disabled = peelMode.value !== 'umbra';
+    apertureSlider.disabled = disabled;
+    apertureValue.textContent = disabled ? '(umbra mode only)' : `E = ${apertureFromSlider().toFixed(3)}`;
+  }
+  apertureSlider.addEventListener('input', updateApertureLabel);
+  peelMode.addEventListener('change', updateApertureLabel);
+  updateApertureLabel();
+
+  // Size-dependent resources: one array layer per peeled layer for color and linear depth.
+  let depthAttachment: GPUTexture | undefined;
+  let colorLayers: GPUTexture | undefined;
+  let depthLayers: GPUTexture | undefined;
+  let colorLayerViews: GPUTextureView[] = [];
+  let depthLayerViews: GPUTextureView[] = [];
+  let peelBindGroups: GPUBindGroup[] = [];
+  let displayBindGroup!: GPUBindGroup;
+  let coverageBindGroup!: GPUBindGroup;
   function resize(): void {
-    const width = Math.max(1, Math.min(Math.round(canvas!.clientWidth * devicePixelRatio), device.limits.maxTextureDimension2D));
-    const height = Math.max(1, Math.min(Math.round(canvas!.clientHeight * devicePixelRatio), device.limits.maxTextureDimension2D));
-    if (canvas!.width === width && canvas!.height === height) return;
-    canvas!.width = width;
-    canvas!.height = height;
+    const width = Math.max(1, Math.min(Math.round(canvas.clientWidth * devicePixelRatio), device.limits.maxTextureDimension2D));
+    const height = Math.max(1, Math.min(Math.round(canvas.clientHeight * devicePixelRatio), device.limits.maxTextureDimension2D));
+    if (canvas.width === width && canvas.height === height && colorLayers) return;
+    canvas.width = width;
+    canvas.height = height;
     depthAttachment?.destroy();
-    colorTexture?.destroy();
-    linearDepthTexture?.destroy();
-    depthAttachment = device.createTexture({ size: [width, height], format: 'depth24plus', usage: GPUTextureUsage.RENDER_ATTACHMENT });
-    colorTexture = device.createTexture({ size: [width, height], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
-    linearDepthTexture = device.createTexture({ size: [width, height], format: 'r32float', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+    colorLayers?.destroy();
+    depthLayers?.destroy();
+    const usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING;
+    const newDepthAttachment = device.createTexture({ size: [width, height], format: 'depth32float', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+    const newColorLayers = device.createTexture({ size: [width, height, LAYER_COUNT], format: 'rgba8unorm', usage });
+    const newDepthLayers = device.createTexture({ size: [width, height, LAYER_COUNT], format: 'r32float', usage });
+    depthAttachment = newDepthAttachment;
+    colorLayers = newColorLayers;
+    depthLayers = newDepthLayers;
+    const sliceView = (texture: GPUTexture, layer: number) =>
+      texture.createView({ dimension: '2d', baseArrayLayer: layer, arrayLayerCount: 1 });
+    colorLayerViews = Array.from({ length: LAYER_COUNT }, (_, i) => sliceView(newColorLayers, i));
+    depthLayerViews = Array.from({ length: LAYER_COUNT }, (_, i) => sliceView(newDepthLayers, i));
+    // Pass i reads layer i - 1, a different subresource than the one it writes.
+    peelBindGroups = Array.from({ length: LAYER_COUNT }, (_, i) => device.createBindGroup({ layout: peelLayout, entries: [
+      { binding: 0, resource: i === 0 ? dummyDepth.createView() : depthLayerViews[i - 1] },
+      { binding: 1, resource: { buffer: peelUniforms[i] } },
+    ] }));
     displayBindGroup = device.createBindGroup({ layout: displayLayout, entries: [
-      { binding: 0, resource: colorTexture.createView() },
-      { binding: 1, resource: linearDepthTexture.createView() },
+      { binding: 0, resource: newColorLayers.createView({ dimension: '2d-array' }) },
+      { binding: 1, resource: newDepthLayers.createView({ dimension: '2d-array' }) },
       { binding: 2, resource: { buffer: displaySettings } },
     ] });
+    coverageBindGroup = device.createBindGroup({ layout: coverageLayout, entries: [
+      { binding: 0, resource: newDepthLayers.createView({ dimension: '2d-array' }) },
+      { binding: 1, resource: { buffer: countBuffer } },
+    ] });
   }
-  new ResizeObserver(resize).observe(canvas!);
+  new ResizeObserver(resize).observe(canvas);
   resize();
 
+  // Reused every frame (writeBuffer copies the data immediately).
+  const data = new Float32Array(52);
+  const peelData = new DataView(new ArrayBuffer(16));
+  const settingsData = new DataView(new ArrayBuffer(16));
+  let frameIndex = 0;
   let running = true;
   device.lost.then((info) => { running = false; showStatus(`WebGPU device lost: ${info.message || info.reason}`, true); });
   function frame(): void {
     if (!running) return;
     resize();
-    const projection = mat4.perspectiveZO(mat4.create(), Math.PI / 4, canvas!.width / canvas!.height, 0.1, 100);
+    const projection = mat4.perspectiveZO(mat4.create(), FIELD_OF_VIEW, canvas.width / canvas.height, 0.1, 100);
     const eye = vec3.fromValues(
       target[0] + distance * Math.cos(pitch) * Math.sin(yaw),
       target[1] + distance * Math.sin(pitch),
@@ -221,35 +304,59 @@ async function start(): Promise<void> {
     const view = mat4.lookAt(mat4.create(), eye, target, [0, 1, 0]);
     const viewProjection = mat4.multiply(mat4.create(), projection, view);
     for (const item of objects) {
-      const data = new Float32Array(52);
       data.set(viewProjection, 0);
       data.set(view, 16);
       data.set(item.model, 32);
       data.set(item.color, 48);
       device.queue.writeBuffer(item.uniformBuffer, 0, data);
     }
-    const settings = new ArrayBuffer(8);
-    const settingsView = new DataView(settings);
-    settingsView.setUint32(0, viewMode!.value === 'depth' ? 1 : 0, true);
-    // Keep the entire bunny group visible in the diagnostic grayscale view as the camera zooms.
-    settingsView.setFloat32(4, distance + 25, true);
-    device.queue.writeBuffer(displaySettings, 0, settings);
-    const encoder = device.createCommandEncoder();
-    const scenePass = encoder.beginRenderPass({
-      colorAttachments: [
-        { view: colorTexture.createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0.025, g: 0.025, b: 0.03, a: 1 } },
-        { view: linearDepthTexture.createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 0 } },
-      ],
-      depthStencilAttachment: { view: depthAttachment.createView(), depthLoadOp: 'clear', depthStoreOp: 'store', depthClearValue: 1 },
-    });
-    scenePass.setPipeline(pipeline);
-    for (const item of objects) {
-      scenePass.setBindGroup(0, item.bindGroup);
-      scenePass.setVertexBuffer(0, item.mesh.vertexBuffer);
-      scenePass.setIndexBuffer(item.mesh.indexBuffer, 'uint32');
-      scenePass.drawIndexed(item.mesh.indexCount);
+    // World-space width of one pixel per unit of depth, used for the umbra length.
+    const pixelScale = 2 * Math.tan(FIELD_OF_VIEW / 2) / canvas.height;
+    for (let i = 0; i < LAYER_COUNT; i++) {
+      peelData.setUint32(0, i, true);
+      peelData.setUint32(4, peelMode.value === 'umbra' ? 1 : 0, true);
+      peelData.setFloat32(8, apertureFromSlider(), true);
+      peelData.setFloat32(12, pixelScale, true);
+      device.queue.writeBuffer(peelUniforms[i], 0, peelData.buffer as ArrayBuffer);
     }
-    scenePass.end();
+    settingsData.setUint32(0, viewMode.value === 'depth' ? 1 : 0, true);
+    // Keep the entire bunny group visible in the diagnostic grayscale view as the camera zooms.
+    settingsData.setFloat32(4, distance + 25, true);
+    settingsData.setUint32(8, Number(layerSelect.value), true);
+    device.queue.writeBuffer(displaySettings, 0, settingsData.buffer as ArrayBuffer);
+
+    const encoder = device.createCommandEncoder();
+    // Depth peeling: pass i keeps the nearest surface behind layer i - 1 (plus the umbra offset in umbra mode).
+    for (let layer = 0; layer < LAYER_COUNT; layer++) {
+      const pass = encoder.beginRenderPass({
+        colorAttachments: [
+          { view: colorLayerViews[layer], loadOp: 'clear', storeOp: 'store', clearValue: { r: 0.025, g: 0.025, b: 0.03, a: 1 } },
+          { view: depthLayerViews[layer], loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 0 } },
+        ],
+        depthStencilAttachment: { view: depthAttachment!.createView(), depthLoadOp: 'clear', depthStoreOp: 'store', depthClearValue: 1 },
+      });
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(1, peelBindGroups[layer]);
+      for (const item of objects) {
+        pass.setBindGroup(0, item.bindGroup);
+        pass.setVertexBuffer(0, item.mesh.vertexBuffer);
+        pass.setIndexBuffer(item.mesh.indexBuffer, 'uint32');
+        pass.drawIndexed(item.mesh.indexCount);
+      }
+      pass.end();
+    }
+
+    const measureCoverage = !readbackPending && frameIndex % 15 === 0;
+    if (measureCoverage) {
+      encoder.clearBuffer(countBuffer);
+      const compute = encoder.beginComputePass();
+      compute.setPipeline(coveragePipeline);
+      compute.setBindGroup(0, coverageBindGroup);
+      compute.dispatchWorkgroups(Math.ceil(canvas.width / 8), Math.ceil(canvas.height / 8), LAYER_COUNT);
+      compute.end();
+      encoder.copyBufferToBuffer(countBuffer, 0, readbackBuffer, 0, 4 * LAYER_COUNT);
+    }
+
     const displayPass = encoder.beginRenderPass({ colorAttachments: [
       { view: context!.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } },
     ] });
@@ -258,6 +365,18 @@ async function start(): Promise<void> {
     displayPass.draw(3);
     displayPass.end();
     device.queue.submit([encoder.finish()]);
+
+    if (measureCoverage) {
+      readbackPending = true;
+      const total = canvas.width * canvas.height;
+      readbackBuffer.mapAsync(GPUMapMode.READ).then(() => {
+        const counts = new Uint32Array(readbackBuffer.getMappedRange().slice(0));
+        readbackBuffer.unmap();
+        coverageText.textContent = 'Non-empty pixels per layer: ' +
+          Array.from(counts, (count, i) => `L${i} ${(100 * count / total).toFixed(1)}%`).join(' · ');
+      }).catch(() => {}).finally(() => { readbackPending = false; });
+    }
+    frameIndex++;
     requestAnimationFrame(frame);
   }
   showStatus('Drag to rotate · Scroll to zoom');

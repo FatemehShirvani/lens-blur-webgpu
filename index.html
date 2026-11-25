@@ -7,13 +7,35 @@
   </head>
   <body>
     <h1>Real-Time Lens Blur</h1>
-    <label for="view-mode">View:</label>
-    <select id="view-mode">
-      <option value="color">Color</option>
-      <option value="depth">Linear depth</option>
-    </select>
+    <div class="controls">
+      <label>Peeling:
+        <select id="peel-mode">
+          <option value="umbra">Extended umbra (Lee et al.)</option>
+          <option value="standard">Standard</option>
+        </select>
+      </label>
+      <label>Aperture:
+        <input id="aperture" type="range" min="0" max="100" value="50" />
+        <output id="aperture-value"></output>
+      </label>
+      <label>Layer:
+        <select id="layer">
+          <option value="0">0</option>
+          <option value="1">1</option>
+          <option value="2">2</option>
+          <option value="3">3</option>
+        </select>
+      </label>
+      <label>View:
+        <select id="view-mode">
+          <option value="color">Color</option>
+          <option value="depth">Linear depth</option>
+        </select>
+      </label>
+    </div>
     <canvas id="viewport" aria-label="WebGPU viewport"></canvas>
     <p id="status" role="status">Starting WebGPU…</p>
+    <p id="coverage">Non-empty pixels per layer: —</p>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

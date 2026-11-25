@@ -1,4 +1,8 @@
 node_modules/
 dist/
 .vite/
-paper.pdf
+
+# Reference material (copyrighted, large) — kept locally only
+*.pdf
+*.mov
+*.mp4
