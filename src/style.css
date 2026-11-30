@@ -17,7 +17,8 @@ canvas.dragging {
   cursor: grabbing;
 }
 
-#status.error {
+#status.error,
+#coverage.error {
   color: red;
 }
 

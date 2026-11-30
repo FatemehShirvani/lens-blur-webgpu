@@ -2,6 +2,7 @@ import { mat4, vec3 } from 'gl-matrix';
 import shaderSource from './scene.wgsl?raw';
 import displaySource from './display.wgsl?raw';
 import coverageSource from './coverage.wgsl?raw';
+import rangeSource from './range.wgsl?raw';
 import './style.css';
 
 function element<T extends HTMLElement>(selector: string): T {
@@ -17,6 +18,9 @@ const peelMode = element<HTMLSelectElement>('#peel-mode');
 const apertureSlider = element<HTMLInputElement>('#aperture');
 const apertureValue = element<HTMLOutputElement>('#aperture-value');
 const coverageText = element<HTMLParagraphElement>('#coverage');
+const focusSlider = element<HTMLInputElement>('#focus');
+const focusValue = element<HTMLOutputElement>('#focus-value');
+const samplesSelect = element<HTMLSelectElement>('#samples');
 
 /** Number of depth-peeled layers; four depths fit in one RGBA texture, as in the paper. */
 const LAYER_COUNT = 4;
@@ -141,6 +145,7 @@ async function start(): Promise<void> {
     { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
     { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'unfilterable-float', viewDimension: '2d-array' } },
     { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+    { binding: 3, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
   ] });
   const displayPipeline = device.createRenderPipeline({
     layout: device.createPipelineLayout({ bindGroupLayouts: [displayLayout] }),
@@ -148,7 +153,24 @@ async function start(): Promise<void> {
     fragment: { module: displayModule, entryPoint: 'fragmentMain', targets: [{ format }] },
     primitive: { topology: 'triangle-list' },
   });
-  const displaySettings = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const displaySettings = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+
+  // --- Global depth range of all layers (computed on the GPU every frame, read by the lens tracer).
+  const rangeModule = device.createShaderModule({ code: rangeSource });
+  const rangeLayout = device.createBindGroupLayout({ entries: [
+    { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float', viewDimension: '2d-array' } },
+    { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+  ] });
+  const rangePipeline = device.createComputePipeline({
+    layout: device.createPipelineLayout({ bindGroupLayouts: [rangeLayout] }),
+    compute: { module: rangeModule, entryPoint: 'main' },
+  });
+  const rangeBuffer = device.createBuffer({ size: 8, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+  const rangeReset = new Uint32Array([0xffffffff, 0]);
+
+  // --- Click-to-focus: reads layer-0 depth under the cursor.
+  const focusReadback = device.createBuffer({ size: 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  let focusPending = false;
 
   // --- Coverage statistics: non-empty pixel count per layer, read back a few times per second.
   const coverageModule = device.createShaderModule({ code: coverageSource });
@@ -160,8 +182,9 @@ async function start(): Promise<void> {
     layout: device.createPipelineLayout({ bindGroupLayouts: [coverageLayout] }),
     compute: { module: coverageModule, entryPoint: 'main' },
   });
-  const countBuffer = device.createBuffer({ size: 4 * LAYER_COUNT, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
-  const readbackBuffer = device.createBuffer({ size: 4 * LAYER_COUNT, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  const validationBytes = 4 * (LAYER_COUNT + 1);
+  const countBuffer = device.createBuffer({ size: validationBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+  const readbackBuffer = device.createBuffer({ size: validationBytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
   let readbackPending = false;
 
   const bunny = await loadBunny(device);
@@ -202,11 +225,13 @@ async function start(): Promise<void> {
   let draggingPointer: number | null = null;
   let lastX = 0;
   let lastY = 0;
+  let downX = 0;
+  let downY = 0;
   canvas.addEventListener('pointerdown', (event) => {
     if (event.button !== 0) return;
     draggingPointer = event.pointerId;
-    lastX = event.clientX;
-    lastY = event.clientY;
+    lastX = downX = event.clientX;
+    lastY = downY = event.clientY;
     canvas.setPointerCapture(event.pointerId);
     canvas.classList.add('dragging');
   });
@@ -222,21 +247,45 @@ async function start(): Promise<void> {
     draggingPointer = null;
     canvas.classList.remove('dragging');
   }
-  canvas.addEventListener('pointerup', stopDragging);
+  canvas.addEventListener('pointerup', (event) => {
+    // A click without dragging sets the focus distance to the surface under the cursor.
+    const isClick = event.pointerId === draggingPointer && Math.hypot(event.clientX - downX, event.clientY - downY) < 4;
+    stopDragging(event);
+    if (isClick) focusAt(event);
+  });
   canvas.addEventListener('pointercancel', stopDragging);
   canvas.addEventListener('wheel', (event) => {
     event.preventDefault();
     distance = Math.max(3, Math.min(35, distance * Math.exp(event.deltaY * 0.001)));
   }, { passive: false });
 
-  function updateApertureLabel(): void {
-    const disabled = peelMode.value !== 'umbra';
-    apertureSlider.disabled = disabled;
-    apertureValue.textContent = disabled ? '(umbra mode only)' : `E = ${apertureFromSlider().toFixed(3)}`;
+  function updateLabels(): void {
+    apertureValue.textContent = `E = ${apertureFromSlider().toFixed(3)}`;
+    focusValue.textContent = `d_f = ${Number(focusSlider.value).toFixed(2)}`;
   }
-  apertureSlider.addEventListener('input', updateApertureLabel);
-  peelMode.addEventListener('change', updateApertureLabel);
-  updateApertureLabel();
+  apertureSlider.addEventListener('input', updateLabels);
+  focusSlider.addEventListener('input', updateLabels);
+  updateLabels();
+
+  function focusAt(event: PointerEvent): void {
+    if (focusPending || !depthLayers) return;
+    const rect = canvas.getBoundingClientRect();
+    const x = Math.floor((event.clientX - rect.left) * canvas.width / rect.width);
+    const y = Math.floor((event.clientY - rect.top) * canvas.height / rect.height);
+    if (x < 0 || y < 0 || x >= canvas.width || y >= canvas.height) return;
+    focusPending = true;
+    const encoder = device.createCommandEncoder();
+    encoder.copyTextureToBuffer({ texture: depthLayers, origin: [x, y, 0] }, { buffer: focusReadback }, [1, 1, 1]);
+    device.queue.submit([encoder.finish()]);
+    focusReadback.mapAsync(GPUMapMode.READ).then(() => {
+      const depth = new Float32Array(focusReadback.getMappedRange())[0];
+      focusReadback.unmap();
+      if (depth > 0) { // clicking the empty background leaves the focus unchanged
+        focusSlider.value = String(Math.min(Number(focusSlider.max), Math.max(Number(focusSlider.min), depth)));
+        updateLabels();
+      }
+    }).catch(() => {}).finally(() => { focusPending = false; });
+  }
 
   // Size-dependent resources: one array layer per peeled layer for color and linear depth.
   let depthAttachment: GPUTexture | undefined;
@@ -247,6 +296,7 @@ async function start(): Promise<void> {
   let peelBindGroups: GPUBindGroup[] = [];
   let displayBindGroup!: GPUBindGroup;
   let coverageBindGroup!: GPUBindGroup;
+  let rangeBindGroup!: GPUBindGroup;
   function resize(): void {
     const width = Math.max(1, Math.min(Math.round(canvas.clientWidth * devicePixelRatio), device.limits.maxTextureDimension2D));
     const height = Math.max(1, Math.min(Math.round(canvas.clientHeight * devicePixelRatio), device.limits.maxTextureDimension2D));
@@ -259,7 +309,8 @@ async function start(): Promise<void> {
     const usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING;
     const newDepthAttachment = device.createTexture({ size: [width, height], format: 'depth32float', usage: GPUTextureUsage.RENDER_ATTACHMENT });
     const newColorLayers = device.createTexture({ size: [width, height, LAYER_COUNT], format: 'rgba8unorm', usage });
-    const newDepthLayers = device.createTexture({ size: [width, height, LAYER_COUNT], format: 'r32float', usage });
+    // COPY_SRC lets click-to-focus read a single depth texel back.
+    const newDepthLayers = device.createTexture({ size: [width, height, LAYER_COUNT], format: 'r32float', usage: usage | GPUTextureUsage.COPY_SRC });
     depthAttachment = newDepthAttachment;
     colorLayers = newColorLayers;
     depthLayers = newDepthLayers;
@@ -276,10 +327,15 @@ async function start(): Promise<void> {
       { binding: 0, resource: newColorLayers.createView({ dimension: '2d-array' }) },
       { binding: 1, resource: newDepthLayers.createView({ dimension: '2d-array' }) },
       { binding: 2, resource: { buffer: displaySettings } },
+      { binding: 3, resource: { buffer: rangeBuffer } },
     ] });
     coverageBindGroup = device.createBindGroup({ layout: coverageLayout, entries: [
       { binding: 0, resource: newDepthLayers.createView({ dimension: '2d-array' }) },
       { binding: 1, resource: { buffer: countBuffer } },
+    ] });
+    rangeBindGroup = device.createBindGroup({ layout: rangeLayout, entries: [
+      { binding: 0, resource: newDepthLayers.createView({ dimension: '2d-array' }) },
+      { binding: 1, resource: { buffer: rangeBuffer } },
     ] });
   }
   new ResizeObserver(resize).observe(canvas);
@@ -288,7 +344,10 @@ async function start(): Promise<void> {
   // Reused every frame (writeBuffer copies the data immediately).
   const data = new Float32Array(52);
   const peelData = new DataView(new ArrayBuffer(16));
-  const settingsData = new DataView(new ArrayBuffer(16));
+  const settingsData = new DataView(new ArrayBuffer(32));
+  const viewModes: Record<string, number> = { color: 0, depth: 1, lens: 2, 'pinhole-error': 3 };
+  let frameTimeAverage = 0;
+  let lastFrameTime = performance.now();
   let frameIndex = 0;
   let running = true;
   device.lost.then((info) => { running = false; showStatus(`WebGPU device lost: ${info.message || info.reason}`, true); });
@@ -319,11 +378,18 @@ async function start(): Promise<void> {
       peelData.setFloat32(12, pixelScale, true);
       device.queue.writeBuffer(peelUniforms[i], 0, peelData.buffer as ArrayBuffer);
     }
-    settingsData.setUint32(0, viewMode.value === 'depth' ? 1 : 0, true);
+    const tanHalf = Math.tan(FIELD_OF_VIEW / 2);
+    settingsData.setUint32(0, viewModes[viewMode.value] ?? 0, true);
     // Keep the entire bunny group visible in the diagnostic grayscale view as the camera zooms.
     settingsData.setFloat32(4, distance + 25, true);
     settingsData.setUint32(8, Number(layerSelect.value), true);
+    settingsData.setUint32(12, Number(samplesSelect.value), true);
+    settingsData.setFloat32(16, apertureFromSlider(), true);
+    settingsData.setFloat32(20, Number(focusSlider.value), true);
+    settingsData.setFloat32(24, tanHalf * canvas.width / canvas.height, true);
+    settingsData.setFloat32(28, tanHalf, true);
     device.queue.writeBuffer(displaySettings, 0, settingsData.buffer as ArrayBuffer);
+    device.queue.writeBuffer(rangeBuffer, 0, rangeReset);
 
     const encoder = device.createCommandEncoder();
     // Depth peeling: pass i keeps the nearest surface behind layer i - 1 (plus the umbra offset in umbra mode).
@@ -346,6 +412,13 @@ async function start(): Promise<void> {
       pass.end();
     }
 
+    // Global depth range of the layers; the lens tracer marches only inside it.
+    const rangePass = encoder.beginComputePass();
+    rangePass.setPipeline(rangePipeline);
+    rangePass.setBindGroup(0, rangeBindGroup);
+    rangePass.dispatchWorkgroups(Math.ceil(canvas.width / 8), Math.ceil(canvas.height / 8));
+    rangePass.end();
+
     const measureCoverage = !readbackPending && frameIndex % 15 === 0;
     if (measureCoverage) {
       encoder.clearBuffer(countBuffer);
@@ -354,7 +427,7 @@ async function start(): Promise<void> {
       compute.setBindGroup(0, coverageBindGroup);
       compute.dispatchWorkgroups(Math.ceil(canvas.width / 8), Math.ceil(canvas.height / 8), LAYER_COUNT);
       compute.end();
-      encoder.copyBufferToBuffer(countBuffer, 0, readbackBuffer, 0, 4 * LAYER_COUNT);
+      encoder.copyBufferToBuffer(countBuffer, 0, readbackBuffer, 0, validationBytes);
     }
 
     const displayPass = encoder.beginRenderPass({ colorAttachments: [
@@ -372,14 +445,24 @@ async function start(): Promise<void> {
       readbackBuffer.mapAsync(GPUMapMode.READ).then(() => {
         const counts = new Uint32Array(readbackBuffer.getMappedRange().slice(0));
         readbackBuffer.unmap();
+        const invalidPixels = counts[LAYER_COUNT];
         coverageText.textContent = 'Non-empty pixels per layer: ' +
-          Array.from(counts, (count, i) => `L${i} ${(100 * count / total).toFixed(1)}%`).join(' · ');
+          Array.from(counts.slice(0, LAYER_COUNT), (count, i) => `L${i} ${(100 * count / total).toFixed(1)}%`).join(' · ') +
+          ` · Depth-order violations: ${invalidPixels} ${invalidPixels === 0 ? '(PASS)' : '(FAIL)'}`;
+        coverageText.classList.toggle('error', invalidPixels !== 0);
       }).catch(() => {}).finally(() => { readbackPending = false; });
+    }
+    // Frame interval (capped by the display refresh rate), smoothed, for a rough cost estimate.
+    const now = performance.now();
+    frameTimeAverage = frameTimeAverage * 0.95 + (now - lastFrameTime) * 0.05;
+    lastFrameTime = now;
+    if (frameIndex % 30 === 0) {
+      showStatus(`Drag to rotate · Scroll to zoom · Click to focus · ${frameTimeAverage.toFixed(1)} ms/frame`);
     }
     frameIndex++;
     requestAnimationFrame(frame);
   }
-  showStatus('Drag to rotate · Scroll to zoom');
+  showStatus('Drag to rotate · Scroll to zoom · Click to focus');
   requestAnimationFrame(frame);
 }
 
